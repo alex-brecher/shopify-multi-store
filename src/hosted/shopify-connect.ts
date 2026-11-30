@@ -702,7 +702,8 @@ export class ShopifyConnections {
       const renew = auto
         ? `<form class="inline" method="post" action="/stores">${csrfField}<input type="hidden" name="action" value="renew"><input type="hidden" name="store" value="${escapeHtml(store.alias)}"><button type="submit">Renew now</button></form>`
         : "";
-      const disconnect = record
+      // Offline approvers keep a Disconnect after their 24-hour per-user record ages out.
+      const disconnect = record || offline
         ? `<form class="inline" method="post" action="/stores">${csrfField}<input type="hidden" name="action" value="disconnect"><input type="hidden" name="store" value="${escapeHtml(store.alias)}"><button class="danger" type="submit">Disconnect</button></form>`
         : "";
       return `<li class="store"><div class="store-main"><div class="store-name">${escapeHtml(store.alias)} ${pill}${isReadOnly(store.alias, session.email) ? ` <span class="pill off" title="Changes to this store are turned off for you on this server.">Read only</span>` : ""}</div><code class="muted">${escapeHtml(store.shop)}</code>${detail ? `<div class="muted">${detail}</div>` : ""}</div><div class="store-actions">${connect}${renew}${disconnect}</div></li>`;
@@ -809,7 +810,11 @@ ${note ? `<div class="warn"><p>${escapeHtml(note)}</p></div>` : ""}
           ? `Renewed ${store.alias}: Shopify issued a new token pair. Automatic renewal is good for another ${Math.round((after.refreshExpiresAt - this.now()) / 86_400_000)} days.`
           : `${store.alias} was not renewed${after?.failure ? `: ${after.failure.reason}` : "."}`;
       } catch (error) {
-        message = `${store.alias} was not renewed: ${error instanceof Error ? error.message : "unknown error"}`;
+        // Only this module's own messages reach the page; anything else is internal text.
+        message = `${store.alias} was not renewed: ${error instanceof OfflineTokenError ? error.message : "something went wrong on this server. Try again in a minute."}`;
+        if (!(error instanceof OfflineTokenError)) {
+          await this.options.auth.auditAuth({ event: "shopify_refresh_failed", user: session.email, store: store.alias, reason: "Renew now failed with an unexpected error", error: auditError(error) });
+        }
       }
       return this.render(session, message);
     }
@@ -817,10 +822,20 @@ ${note ? `<div class="warn"><p>${escapeHtml(note)}</p></div>` : ""}
       const alias = form.get("store") ?? "";
       const store = (await this.visibleStores()).find((candidate) => candidate.alias.toLowerCase() === alias.toLowerCase());
       if (!store) return this.render(session, "That store was not found.", 404);
+      // Off the store's offline approvers first (the token goes when nobody approves it), so a
+      // renewal holding the lease leaves everything as it was rather than half disconnected.
+      // This runs whenever offline tokens are on, so someone since taken off OFFLINE_TOKEN_USERS
+      // can still withdraw an old approval. remove() only reads the record, and takes the lease
+      // only when this person is an approver. With offline tokens off, nothing offline is touched.
+      if (this.offlineEnabled) {
+        try {
+          await this.offline.remove(session.email, store);
+        } catch (error) {
+          await this.options.auth.auditAuth({ event: "shopify_disconnect_failed", user: session.email, store: store.alias, reason: error instanceof OfflineTokenError ? `offline approval not removed (${error.kind}); nothing changed` : "offline approval not removed; nothing changed", error: auditError(error) });
+          return this.render(session, `${store.alias} was not disconnected: ${error instanceof OfflineTokenError && error.kind === "busy" ? "its connection is being renewed right now" : "something went wrong on this server"}. Nothing changed. Press Disconnect again in a minute.`, 503);
+        }
+      }
       await this.options.store.delete("shopify_token", tokenKey(session.email, store.alias));
-      // Allowlisted: off the store's offline approvers too; the token goes when nobody approves it.
-      // Everyone else's Disconnect never touches offline records or the store lease.
-      if (this.offlineFor(session.email)) await this.offline.remove(session.email, store);
       await this.options.auth.auditAuth({ event: "shopify_disconnected", user: session.email, store: store.alias });
       return redirect("/stores");
     }
@@ -1057,7 +1072,8 @@ ${this.connectForm(session, checked.store.alias, chain, "Continue to Shopify", "
     try {
       token = await this.offline.approve(session.email, store, code);
     } catch (error) {
-      token = { error: error instanceof Error ? error.message : "Shopify did not issue a token. Try again.", failed: error };
+      // OfflineTokenError text is written for people ("busy"); anything else stays in the audit only.
+      token = { error: error instanceof OfflineTokenError ? error.message : "Shopify did not issue a token. Try again.", failed: error };
     }
     if ("error" in token) {
       await this.options.auth.auditAuth({ event: "shopify_connect_denied", user: session.email, store: store.alias, reason: token.failed ? "offline token exchange failed" : `offline token refused: ${token.error}`, ...(token.failed ? { error: auditError(token.failed) } : {}) });
