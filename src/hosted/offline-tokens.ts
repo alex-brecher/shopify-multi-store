@@ -1,4 +1,5 @@
 import type { StoreConfig } from "../config.js";
+import { asciiLower } from "./config.js";
 import { auditError, type AuthAuditEntry } from "./audit.js";
 import { sha256 } from "./oauth.js";
 import type { OAuthStore } from "./store.js";
@@ -153,7 +154,7 @@ export class OfflineTokens {
   /** The store's record if this person approved offline access on it. */
   async authorizedFor(email: string, store: StoreConfig): Promise<OfflineTokenRecord | undefined> {
     const record = await this.record(store);
-    return record && record.authorizedBy.includes(email.toLowerCase()) ? record : undefined;
+    return record && record.authorizedBy.includes(asciiLower(email)) ? record : undefined;
   }
 
   private async put(record: OfflineTokenRecord): Promise<void> {
@@ -256,7 +257,7 @@ export class OfflineTokens {
       if ("error" in token) return token;
       const now = this.now;
       const previous = await this.record(store);
-      const approvers = new Set([...(previous && !previous.failure ? previous.authorizedBy : []), email.toLowerCase()]);
+      const approvers = new Set([...(previous && !previous.failure ? previous.authorizedBy : []), asciiLower(email)]);
       const [encryptedToken, encryptedRefreshToken] = await this.encryptPair(store, token);
       await this.put({
         alias: store.alias,
@@ -281,7 +282,7 @@ export class OfflineTokens {
     await this.withLease(store, async () => {
       const record = await this.record(store);
       if (!record) return;
-      const rest = record.authorizedBy.filter((approver) => approver !== email.toLowerCase());
+      const rest = record.authorizedBy.filter((approver) => approver !== asciiLower(email));
       if (rest.length === record.authorizedBy.length) return;
       if (rest.length) await this.put({ ...record, authorizedBy: rest });
       else await this.options.store.delete("shopify_offline", offlineKey(store.alias));

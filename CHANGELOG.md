@@ -6,7 +6,18 @@ This file records notable changes to Shopify Multi-Store MCP.
 
 ### Changed
 
-- The Codex plugin's MCP server definition moved from `.mcp.json` to `plugin.mcp.json`, and the npm package ships `plugin.mcp.json` instead of `.mcp.json`. `.mcp.json` is now a local, git-ignored file. The Codex plugin manifest version is now 2.3.0, matching `package.json`.
+- The Codex plugin's MCP server definition moved from `.mcp.json` to `plugin.mcp.json`, and the npm package ships `plugin.mcp.json` instead of `.mcp.json`. `.mcp.json` is now a local, git-ignored file. The Codex plugin manifest version is now 2.3.1, matching `package.json`.
+
+## [2.3.1] - 2026-11-30
+
+### Security
+
+- Fixes from the 2026-11 security audit of 2.1.0 to 2.3.0 (`docs/security/2026-11-audit.md`). No high findings.
+- Disconnect stays on `/stores` for a person who approved a store's offline token after their 24-hour per-user record is gone, so they can always withdraw it.
+- Disconnect withdraws an offline approval even after the person was taken off `OFFLINE_TOKEN_USERS`, so a stale approval no longer comes back when they are listed again. It still never takes the lease or writes for someone who is not an approver, and reads nothing offline when the variable is unset.
+- Disconnect while a renewal holds the store changes nothing (it used to delete the per-user token and then fail), says to try again, and is audited as `shopify_disconnect_failed`.
+- Renew now and the offline approval step show a generic message for unexpected server errors instead of the internal error text; the error is audited.
+- Offline approver emails are compared with the same ASCII-only fold as the allowlist. Unchanged for ASCII addresses, which are the only ones the allowlist accepts.
 
 ## [2.3.0] - 2026-11-25
 
