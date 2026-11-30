@@ -4,6 +4,10 @@ This file records notable changes to Shopify Multi-Store MCP.
 
 ## [Unreleased]
 
+### Changed
+
+- The Codex plugin's MCP server definition moved from `.mcp.json` to `plugin.mcp.json`, and the npm package ships `plugin.mcp.json` instead of `.mcp.json`. `.mcp.json` is now a local, git-ignored file. The Codex plugin manifest version is now 2.3.0, matching `package.json`.
+
 ## [2.3.0] - 2026-11-25
 
 ### Added

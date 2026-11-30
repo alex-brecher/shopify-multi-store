@@ -71,7 +71,7 @@
     "scripts/",
     "skills/",
     ".codex-plugin/",
-    ".mcp.json",
+    "plugin.mcp.json",
     "server.json",
     "glama.json",
     "README.md",

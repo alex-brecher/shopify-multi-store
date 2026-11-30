@@ -8,6 +8,7 @@ Notes for coding agents working in this repository.
 - `src/hosted/` is the hosted (multi-user) mode: OAuth server (`oauth.ts`), Shopify sign-in and store connections (`shopify-connect.ts`), HTML pages and security headers (`html.ts`), known client redirect URIs (`known-clients.ts`).
 - `src/workers/` is the Cloudflare Workers entry point and Durable Object store.
 - `tests/` holds `node:test` suites that import from `dist/`.
+- `.mcp.json` is local and git-ignored (AgentsRoom and MCP clients rewrite it). Run the local server with `npm ci && npm run build && node ./dist/index.js`; register it with `claude mcp add shopify-multi-store -- node ./dist/index.js`. The Codex plugin's server definition is `plugin.mcp.json`, listed in `.codex-plugin/plugin.json` and `package.json` `files`.
 
 ## Checks
 
