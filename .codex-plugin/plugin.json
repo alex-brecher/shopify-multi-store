@@ -1,6 +1,6 @@
 {
   "name": "shopify-multi-store",
-  "version": "1.6.0",
+  "version": "2.3.1",
   "description": "Connect every Shopify store to Codex. Search products, compare catalogs, find stock and fulfillment gaps, and make guarded updates.",
   "author": {
     "name": "Alex Brecher"
@@ -26,5 +26,5 @@
       "Run an Admin GraphQL query on a named store."
     ]
   },
-  "mcpServers": "./.mcp.json"
+  "mcpServers": "./plugin.mcp.json"
 }

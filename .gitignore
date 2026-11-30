@@ -9,3 +9,7 @@ coverage/
 
 .wrangler/
 .dev.vars
+
+# Local MCP client config: AgentsRoom and MCP clients rewrite it. The Codex plugin ships plugin.mcp.json.
+.mcp.json
+.agentsroom/
