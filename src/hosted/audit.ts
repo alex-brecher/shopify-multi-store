@@ -38,6 +38,7 @@ export interface AuthAuditEntry {
     | "shopify_connected"
     | "shopify_connect_denied"
     | "shopify_disconnected"
+    | "shopify_disconnect_failed"
     | "shopify_token_refreshed"
     | "shopify_refresh_failed";
   timestamp: string;

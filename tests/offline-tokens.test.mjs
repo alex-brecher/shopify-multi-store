@@ -10,7 +10,7 @@ import { enableHostedMode } from "../dist/runtime.js";
 import { DurableObjectStore, OAuthStoreObject } from "../dist/workers/do-store.js";
 import { loadStores } from "../dist/config.js";
 import {
-  ORIGIN, auditLines, call, connectHop, login, mcpClient, setup, shopifyBack, shopifyMock, storesSession, useStores
+  ORIGIN, SECRET as SECRET_VALUE, auditLines, call, connectHop, login, mcpClient, setup, shopifyBack, shopifyMock, storesSession, useStores
 } from "./hosted-fixture.mjs";
 
 enableHostedMode();
@@ -492,19 +492,21 @@ test("a lease is released only by its owner", async (t) => {
   assert.deepEqual(await store.get("shopify_lease", leaseKey("main")), { id: "someone-else" }, "the other holder's lease is left alone");
 });
 
-test("Disconnect by someone not on the allowlist, or not an approver, never touches offline records or the lease", async (t) => {
-  for (const [users, who] of [[[SAM], PAT], [[PAT, SAM], SAM]]) {
-    await t.test(`${who} with allowlist ${users.join(",")}`, async (sub) => {
+test("Disconnect never takes the lease or writes an offline record for a non-approver, and reads nothing offline with the feature off", async (t) => {
+  // [allowlist, who]: feature on and not listed; feature on and listed but not an approver; feature off.
+  for (const [users, who] of [[[SAM], PAT], [[PAT, SAM], SAM], [[], PAT]]) {
+    await t.test(`${who} with allowlist "${users.join(",")}"`, async (sub) => {
       const { store, kinds } = recordingStore();
       const { app } = await offlineApp(sub, users, { store });
       const cookie = await storesSession(app, who, "wholesale", `online-wholesale-${who}`);
-      kinds.length = 0;
       const csrf = /name="csrf" value="([^"]+)"/.exec(await storesPage(app, cookie))[1];
       kinds.length = 0;
       const done = await call(app, "/stores", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", origin: ORIGIN, cookie }, body: new URLSearchParams({ csrf, action: "disconnect", store: "wholesale" }) });
       assert.equal(done.status, 303);
       assert.ok(!kinds.some((kind) => kind.endsWith(":shopify_lease")), kinds.join(" "));
-      if (!users.includes(who)) assert.ok(!kinds.some((kind) => kind.endsWith(":shopify_offline")), kinds.join(" "));
+      const offline = kinds.filter((kind) => kind.endsWith(":shopify_offline"));
+      // With offline tokens on, Disconnect looks up the record once (a former approver may withdraw); it never writes.
+      assert.deepEqual(offline, users.length ? ["get:shopify_offline"] : [], kinds.join(" "));
     });
   }
 });
@@ -530,4 +532,239 @@ test("Renew now forces a refresh for an allowlisted approver (the post-deploy ca
   const refused = await post(sam, /name="csrf" value="([^"]+)"/.exec(samHtml)[1]);
   assert.equal(refused.status, 400);
   assert.match(await refused.text(), /Unknown action/);
+});
+
+// ---------- 2026-11 security audit (docs/security/2026-11-audit.md) ----------
+
+const form = (app, cookie, fields, headers = {}) => call(app, "/stores", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", origin: ORIGIN, cookie, ...headers }, body: new URLSearchParams(fields) });
+const csrfOf = (html) => /name="csrf" value="([^"]+)"/.exec(html)[1];
+const disconnectButtons = (html) => [...html.matchAll(/name="action" value="disconnect"><input type="hidden" name="store" value="([^"]+)">/g)].map((m) => m[1]);
+
+test("audit: Renew now and Disconnect refuse a missing or wrong CSRF token and a cross-site Origin, and change nothing", async (t) => {
+  const { app, store, shopify } = await offlineApp(t);
+  const cookie = await storesSession(app, PAT);
+  await reconnectAll(app, cookie);
+  const csrf = csrfOf(await storesPage(app, cookie));
+  const snapshot = async () => JSON.stringify([await store.get("shopify_offline", offlineKey("main")), (await store.entries("shopify_token")).length, await store.get("shopify_lease", leaseKey("main"))]);
+  const before = await snapshot();
+  const calls = shopify.calls.length;
+  for (const action of ["renew", "disconnect"]) {
+    for (const [fields, headers] of [
+      [{ action, store: "main" }, {}],
+      [{ csrf: "wrong", action, store: "main" }, {}],
+      [{ csrf: `${csrf.slice(0, -1)}x`, action, store: "main" }, {}],
+      [{ csrf, action, store: "main" }, { origin: "https://evil.example" }],
+      [{ csrf, action, store: "main" }, { origin: "null" }]
+    ]) {
+      const response = await form(app, cookie, fields, headers);
+      assert.equal(response.status, 403, `${action} ${JSON.stringify(fields)} ${JSON.stringify(headers)}`);
+    }
+    // Signed out (no session cookie) is refused too, even with a valid-looking token.
+    assert.equal((await form(app, "", { csrf, action, store: "main" })).status, 401);
+  }
+  assert.equal(await snapshot(), before, "no record changed");
+  assert.equal(shopify.calls.length, calls, "nothing reached Shopify");
+});
+
+test("audit: Renew now is refused for an allowlisted non-approver and for an approver since taken off the allowlist, with no Shopify call", async (t) => {
+  const shared = new MemoryStore();
+  const first = await offlineApp(t, [PAT, SAM], { store: shared });
+  await reconnectAll(first.app, await storesSession(first.app, PAT));
+  const calls = () => first.shopify.calls.filter((c) => c.kind === "refresh").length;
+  // Sam is allowlisted but never approved main.
+  const sam = await storesSession(first.app, SAM, "wholesale", "online-wholesale-sam");
+  const refused = await form(first.app, sam, { csrf: csrfOf(await storesPage(first.app, sam)), action: "renew", store: "main" });
+  assert.equal(refused.status, 400);
+  assert.match(await refused.text(), /does not renew automatically for you yet/);
+  assert.equal(calls(), 0);
+  // The same records, served with Pat taken off the allowlist.
+  const later = await setup(t, { store: shared }, { fetch: first.shopify.fetch, offlineTokenUsers: [SAM], sleep: fastSleep });
+  const pat = await storesSession(later.app, PAT, "main", "online-main-pat-again");
+  const html = await storesPage(later.app, pat);
+  assert.doesNotMatch(html, /Renew now/);
+  const gone = await form(later.app, pat, { csrf: csrfOf(html), action: "renew", store: "main" });
+  assert.equal(gone.status, 400);
+  assert.equal(calls(), 0);
+});
+
+test("audit: taken off the allowlist, the next tool call never uses the store's offline token", async (t) => {
+  const requests = await shopifyMock(t);
+  const shared = new MemoryStore();
+  const first = await offlineApp(t, [PAT], { store: shared });
+  await reconnectAll(first.app, await storesSession(first.app, PAT));
+  const later = await setup(t, { store: shared }, { fetch: first.shopify.fetch, offlineTokenUsers: [SAM], sleep: fastSleep });
+  // Pat signs in again on main; wholesale still has the per-user token from Pat's identity check.
+  const count = requests.length;
+  const client = await mcpClient(t, later.app, (await login(later.app, PAT, { alias: "main", token: "pat-online-main-3" })).accessToken);
+  await client.callTool({ name: "shopify_get_shop_info", arguments: { store: "main" } });
+  assert.equal(requests.at(-1).token, "pat-online-main-3", "Pat's own per-user token, not the offline one");
+  await client.callTool({ name: "shopify_get_shop_info", arguments: { store: "wholesale" } });
+  assert.equal(requests.at(-1).token, "online-wholesale-pat");
+  assert.ok(requests.slice(count).every((request) => !/^shpat_off_/.test(request.token ?? "")), "the offline token is never sent");
+});
+
+test("audit: a used offline state cannot be replayed, and an offline leg after the 10-minute per-user window stores nothing", async (t) => {
+  const { app, store, shopify, advance, auditPath } = await offlineApp(t);
+  const cookie = await storesSession(app, PAT);
+  const start = async () => {
+    const started = await call(app, "/shopify/connect", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", origin: ORIGIN, cookie }, body: new URLSearchParams({ csrf: csrfOf(await storesPage(app, cookie)), store: "wholesale" }) });
+    const perUser = await connectHop(started);
+    assert.deepEqual(perUser.searchParams.getAll("grant_options[]"), ["per-user"]);
+    const next = await shopifyBack(app, perUser, { cookie, token: "online-wholesale-pat" });
+    const offline = await connectHop(next);
+    assert.deepEqual(offline.searchParams.getAll("grant_options[]"), []);
+    return offline;
+  };
+  // Stale: the per-user check is over 10 minutes old when Shopify comes back.
+  const late = await start();
+  advance(9 * 60_000);
+  // (Still inside the state's own 10 minutes, so only the per-user window refuses it.)
+  const offlineCalls = () => shopify.calls.filter((c) => c.kind === "offline").length;
+  const record = await store.get("shopify_token", (await store.entries("shopify_token")).find(([, r]) => r.alias === "wholesale")[0]);
+  await store.put("shopify_token", (await store.entries("shopify_token")).find(([, r]) => r.alias === "wholesale")[0], { ...record, connectedAt: record.connectedAt - 2 * 60_000 }, Date.now() + 86_400_000 * 40);
+  const stale = await shopifyBack(app, late, { cookie, token: "unused" });
+  assert.equal(stale.status, 403);
+  assert.equal(offlineCalls(), 0, "the code was never exchanged");
+  assert.equal(await store.get("shopify_offline", offlineKey("wholesale")), undefined);
+  // Replay: a state that was used once is refused the second time.
+  const fresh = await start();
+  const ok = await shopifyBack(app, fresh, { cookie, token: "unused" });
+  assert.equal(ok.status, 303);
+  assert.equal(offlineCalls(), 1);
+  const approved = await store.get("shopify_offline", offlineKey("wholesale"));
+  const replay = await shopifyBack(app, fresh, { cookie, token: "unused" });
+  assert.equal(replay.status, 400);
+  assert.equal(offlineCalls(), 1, "no second exchange");
+  assert.deepEqual(await store.get("shopify_offline", offlineKey("wholesale")), approved, "nothing changed");
+  const denied = (await auditLines(auditPath)).filter((line) => line.event === "shopify_connect_denied");
+  assert.ok(denied.some((line) => /without a fresh per-user check/.test(line.reason)));
+  assert.ok(denied.some((line) => /missing, expired, reused, or foreign state/.test(line.reason)));
+});
+
+test("audit: read-only mode blocks writes for a caller on a store's offline token", async (t) => {
+  const requests = await shopifyMock(t);
+  const { app } = await offlineApp(t);
+  await reconnectAll(app, await storesSession(app, PAT));
+  process.env.SHOPIFY_READ_ONLY_STORES = "main";
+  t.after(() => { delete process.env.SHOPIFY_READ_ONLY_STORES; });
+  const client = await mcpClient(t, app, (await login(app, PAT, { alias: "main", token: "pat-online-main-2" })).accessToken);
+  const read = await client.callTool({ name: "shopify_get_shop_info", arguments: { store: "main" } });
+  assert.notEqual(read.isError, true, JSON.stringify(read));
+  assert.match(requests.at(-1).token, /^shpat_off_main_/, "the call runs on the offline token");
+  const count = requests.length;
+  for (const mutation of [
+    "mutation { productUpdate(product: {id: \"gid://shopify/Product/1\", title: \"x\"}) { product { id } } }",
+    "mutation { bulkOperationRunMutation(mutation: \"mutation { productDelete(input: {id: \\\"gid://shopify/Product/1\\\"}) { deletedProductId } }\", stagedUploadPath: \"x\") { bulkOperation { id } } }"
+  ]) {
+    const result = await client.callTool({ name: "shopify_graphql_mutation", arguments: { store: "main", mutation, confirm: true } });
+    assert.equal(result.isError, true, mutation);
+    // Refused before anything is sent: read-only, or (bulk mutations) the action denylist first.
+    assert.match(result.content[0].text, /Read-only: changes to main are turned off|on this server's action denylist/);
+  }
+  const sneaky = await client.callTool({ name: "shopify_graphql_query", arguments: { store: "main", query: "mutation { productDelete(input: {id: \"gid://shopify/Product/1\"}) { deletedProductId } }" } });
+  assert.equal(sneaky.isError, true);
+  assert.equal(requests.length, count, "no write reached Shopify");
+});
+
+test("audit: Disconnect stays available to an offline approver after the per-user record is gone, and withdraws the approval", async (t) => {
+  const { app, store } = await offlineApp(t);
+  const cookie = await storesSession(app, PAT);
+  await reconnectAll(app, cookie);
+  for (const [key] of await store.entries("shopify_token")) await store.delete("shopify_token", key);
+  const html = await storesPage(app, cookie);
+  assert.deepEqual(disconnectButtons(html).sort(), ["main", "wholesale"]);
+  const done = await form(app, cookie, { csrf: csrfOf(html), action: "disconnect", store: "main" });
+  assert.equal(done.status, 303);
+  assert.equal(await store.get("shopify_offline", offlineKey("main")), undefined, "the only approver left, so the token is gone");
+  assert.ok(await store.get("shopify_offline", offlineKey("wholesale")));
+});
+
+test("audit: someone taken off the allowlist can still withdraw their own approval with Disconnect; others' approvals stay", async (t) => {
+  const shared = new MemoryStore();
+  const first = await offlineApp(t, [PAT, SAM], { store: shared });
+  await reconnectAll(first.app, await storesSession(first.app, PAT));
+  await reconnectAll(first.app, await storesSession(first.app, SAM, "wholesale", "online-wholesale-sam"), SAM);
+  assert.deepEqual((await shared.get("shopify_offline", offlineKey("main"))).authorizedBy, [PAT, SAM]);
+  const later = await setup(t, { store: shared }, { fetch: first.shopify.fetch, offlineTokenUsers: [SAM], sleep: fastSleep });
+  const pat = await storesSession(later.app, PAT, "main", "online-main-pat-again");
+  const done = await form(later.app, pat, { csrf: csrfOf(await storesPage(later.app, pat)), action: "disconnect", store: "main" });
+  assert.equal(done.status, 303);
+  assert.deepEqual((await shared.get("shopify_offline", offlineKey("main"))).authorizedBy, [SAM], "Pat's stale approval is gone, Sam's stays");
+  // Re-listing Pat later does not bring the old approval back.
+  const relisted = await setup(t, { store: shared }, { fetch: first.shopify.fetch, offlineTokenUsers: [PAT, SAM], sleep: fastSleep });
+  const access = relisted.app.shopify.accessFor(PAT);
+  await access.load();
+  assert.equal(access.tokens.has("main"), false);
+});
+
+test("audit: Disconnect while a renewal holds the lease changes nothing, says to retry, and is audited", async (t) => {
+  const { app, store, auditPath } = await offlineApp(t);
+  const cookie = await storesSession(app, PAT);
+  await reconnectAll(app, cookie);
+  const offline = await store.get("shopify_offline", offlineKey("main"));
+  const tokens = (await store.entries("shopify_token")).length;
+  await store.put("shopify_lease", leaseKey("main"), { id: "someone-else" }, Date.now() + 3600_000);
+  const response = await form(app, cookie, { csrf: csrfOf(await storesPage(app, cookie)), action: "disconnect", store: "main" });
+  assert.equal(response.status, 503);
+  assert.match(await response.text(), /main was not disconnected: its connection is being renewed right now\. Nothing changed\. Press Disconnect again in a minute\./);
+  assert.deepEqual(await store.get("shopify_offline", offlineKey("main")), offline);
+  assert.equal((await store.entries("shopify_token")).length, tokens, "the per-user token is kept too");
+  const failed = (await auditLines(auditPath)).filter((line) => line.event === "shopify_disconnect_failed");
+  assert.equal(failed.length, 1);
+  assert.equal(failed[0].store, "main");
+  assert.match(failed[0].reason, /\(busy\); nothing changed/);
+  assert.ok(!(await auditLines(auditPath)).some((line) => line.event === "shopify_disconnected"));
+});
+
+test("audit: an unexpected error during Renew now shows a generic message, never the internal text", async (t) => {
+  const inner = new MemoryStore();
+  let breakWrites = false;
+  const store = new Proxy(inner, { get(target, name) {
+    const value = target[name];
+    if (name === "put") return (kind, ...rest) => (breakWrites && kind === "shopify_offline" ? Promise.reject(new Error("D1_ERROR: internal table shopify_offline at /srv/secret/path")) : value.call(target, kind, ...rest));
+    return typeof value === "function" ? value.bind(target) : value;
+  } });
+  const { app, auditPath } = await offlineApp(t, [PAT], { store });
+  const cookie = await storesSession(app, PAT);
+  await reconnectAll(app, cookie);
+  breakWrites = true;
+  const response = await form(app, cookie, { csrf: csrfOf(await storesPage(app, cookie)), action: "renew", store: "main" });
+  const html = await response.text();
+  assert.match(html, /main was not renewed: something went wrong on this server\. Try again in a minute\./);
+  assert.doesNotMatch(html, /D1_ERROR|secret\/path|shopify_offline/);
+  const line = (await auditLines(auditPath)).find((entry) => entry.reason === "Renew now failed with an unexpected error");
+  assert.ok(line, "audited");
+  assert.doesNotMatch(JSON.stringify(line), /secret\/path/);
+});
+
+test("audit: no access token, refresh token or client secret reaches the audit log, console or any page", async (t) => {
+  const logged = [];
+  for (const method of ["log", "error", "warn", "info"]) {
+    const original = console[method];
+    console[method] = (...args) => { logged.push(args.map(String).join(" ")); };
+    t.after(() => { console[method] = original; });
+  }
+  const { app, shopify, advance, auditPath } = await offlineApp(t);
+  const cookie = await storesSession(app, PAT);
+  const pages = [];
+  await reconnectAll(app, cookie);
+  pages.push(await storesPage(app, cookie));
+  const renew = async () => pages.push(await (await form(app, cookie, { csrf: csrfOf(pages.at(-1)), action: "renew", store: "main" })).text());
+  await renew(); // approve + refresh
+  shopify.answer(503, "<html>busy</html>");
+  await renew(); // transient failure
+  shopify.answer(401, { error: "invalid_request" });
+  await renew(); // refused
+  shopify.answer(undefined);
+  advance(2 * 3600_000);
+  const access = app.shopify.accessFor(PAT);
+  await access.load();
+  await access.token("wholesale"); // refresh on use
+  pages.push(await storesPage(app, cookie));
+  const secrets = [/shpat_off_/, /shprt_/, new RegExp(SECRET_VALUE), /online-main-token/, /online-wholesale-pat/];
+  const haystacks = { audit: JSON.stringify(await auditLines(auditPath)), console: logged.join("\n"), pages: pages.join("\n") };
+  assert.ok(shopify.calls.some((c) => c.kind === "refresh"), "refreshes happened");
+  for (const [where, text] of Object.entries(haystacks)) {
+    for (const secret of secrets) assert.doesNotMatch(text, secret, `${secret} in ${where}`);
+  }
 });
