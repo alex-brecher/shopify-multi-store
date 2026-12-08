@@ -1,5 +1,7 @@
 # AGENTS.md
 
+Sessions and agents never push or merge to main. Open a pull request and leave merging to a person (or the repo's release owner).
+
 Notes for coding agents working in this repository.
 
 ## Layout
